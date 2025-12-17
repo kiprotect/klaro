@@ -27,6 +27,7 @@ export default class ConsentManager {
         this.states = {} // keep track of the change (enabled, disabled) of individual services
         this.initialized = {} // keep track of which services have been initialized already
         this.executedOnce = {} //keep track of which services have been executed at least once
+        this.temporaryConsents = {} // keep track of temporary/interactive consents (acceptOnce)
         this.watchers = new Set([])
         this.loadConsents()
         this.applyConsents()
@@ -96,7 +97,10 @@ export default class ConsentManager {
 
     changeAll(value){
         let changedServices = 0
-        this.config.services.filter(service => !service.contextualConsentOnly).map(service => {
+        const servicesToProcess = this.config.services.filter(service => !service.contextualConsentOnly)
+
+        // First pass: update all services
+        servicesToProcess.map(service => {
             if(service.required || this.config.required || value) {
                 if (this.updateConsent(service.name, true))
                     changedServices++
@@ -105,12 +109,52 @@ export default class ConsentManager {
                     changedServices++
             }
         })
+
+        // Second pass: ensure dependencies are enabled for enabled services
+        if (value) {
+            servicesToProcess.forEach(service => {
+                if (this.consents[service.name] && service.dependsOn) {
+                    const dependencies = Array.isArray(service.dependsOn) ? service.dependsOn : [service.dependsOn]
+                    dependencies.forEach(depName => {
+                        if (!this.consents[depName]) {
+                            this.consents[depName] = true
+                            changedServices++
+                        }
+                    })
+                }
+            })
+        }
+
         return changedServices
     }
 
     updateConsent(name, value){
         const changed = (this.consents[name] || false) !== value
         this.consents[name] = value
+
+        // Handle dependsOn: if enabling a service, also enable its dependencies
+        if (value) {
+            const service = this.getService(name)
+            if (service && service.dependsOn) {
+                const dependencies = Array.isArray(service.dependsOn) ? service.dependsOn : [service.dependsOn]
+                dependencies.forEach(depName => {
+                    if (!this.consents[depName]) {
+                        this.consents[depName] = true
+                    }
+                })
+            }
+        } else {
+            // If disabling a service, also disable all services that depend on it
+            this.config.services.forEach(service => {
+                if (service.dependsOn) {
+                    const dependencies = Array.isArray(service.dependsOn) ? service.dependsOn : [service.dependsOn]
+                    if (dependencies.includes(name) && this.consents[service.name]) {
+                        this.consents[service.name] = false
+                    }
+                }
+            })
+        }
+
         this.notify('consents', this.consents)
         return changed
     }
@@ -119,6 +163,7 @@ export default class ConsentManager {
         this.consents = this.defaultConsents
         this.states = {}
         this.confirmed = false
+        this.temporaryConsents = {}
         this.applyConsents()
         this.savedConsents = {...this.consents}
         this.store.delete()
@@ -158,6 +203,7 @@ export default class ConsentManager {
         this.store.set(v);
         this.confirmed = true
         this.changed = false
+        this.temporaryConsents = {}
         const changes = this.changedConsents()
         this.savedConsents = {...this.consents}
         this.notify('saveConsents', {changes: changes, consents: this.consents, type: eventType || 'script'})
@@ -203,7 +249,7 @@ export default class ConsentManager {
             const optOut = (service.optOut !== undefined ? service.optOut : (this.config.optOut || false))
             const required = (service.required !== undefined ? service.required : (this.config.required || false))
             //opt out and required services are always treated as confirmed
-            const confirmed = this.confirmed || optOut || dryRun || interactive
+            const confirmed = this.confirmed || optOut || dryRun || interactive || this.temporaryConsents[service.name]
             const consent = (this.getConsent(service.name) && confirmed) || required
             const handlerOpts = {service: service, config: this.config, vars: vars, consents: this.consents, confirmed: this.confirmed}
 
@@ -304,11 +350,31 @@ export default class ConsentManager {
                 parent.insertBefore(newElement, element)
                 parent.removeChild(element)
             } else if (element.tagName === 'SCRIPT' || element.tagName === 'LINK'){
-                // this element is already active, we do not touch it...
-                if (consent && element.type === (type || "") && element.src === src){
-                    // eslint-disable-next-line no-console
-                    console.debug(`Skipping ${element.tagName} for service ${service.name}, as it already has the correct type or src...`)
-                    continue
+                // this element is already in the correct state, we do not touch it...
+                // Use getAttribute to avoid browser normalization issues
+                const actualType = element.getAttribute('type')
+                const actualSrc = element.getAttribute('src')
+                const actualHref = element.getAttribute('href')
+
+                if (consent){
+                    // check if script is already active with correct type and src
+                    const expectedType = type || ""
+                    const hasCorrectType = actualType === expectedType
+                    const hasCorrectSrc = (src === undefined && !actualSrc) || actualSrc === src
+                    const hasCorrectHref = (href === undefined && !actualHref) || actualHref === href
+
+                    if (hasCorrectType && hasCorrectSrc && hasCorrectHref){
+                        // eslint-disable-next-line no-console
+                        console.debug(`Skipping ${element.tagName} for service ${service.name}, as it already has the correct type or src...`)
+                        continue
+                    }
+                } else {
+                    // check if script is already blocked
+                    if (actualType === 'text/plain'){
+                        // eslint-disable-next-line no-console
+                        console.debug(`Skipping ${element.tagName} for service ${service.name}, as it is already blocked...`)
+                        continue
+                    }
                 }
                 // we create a new script instead of updating the node in
                 // place, as the script won't start correctly otherwise
@@ -316,6 +382,9 @@ export default class ConsentManager {
                 for(const attribute of element.attributes){
                     newElement.setAttribute(attribute.name, attribute.value)
                 }
+
+                // Mark this element as internal to prevent MutationObserver loops
+                newElement.setAttribute('data-klaro-internal', 'true')
 
                 if (element.hasAttribute('nonce')) {
                     newElement.setAttribute('nonce', element.nonce)
@@ -337,6 +406,18 @@ export default class ConsentManager {
                 parent.removeChild(element)
             } else {
                 // all other elements (images etc.) are modified in place...
+                // Check if element is already in the correct state (similar to script handling)
+                const currentDisplay = element.style.display
+                const isCurrentlyHidden = currentDisplay === 'none'
+                const shouldBeHidden = !consent
+
+                if (isCurrentlyHidden === shouldBeHidden && ds['modified-by-klaro'] === 'yes'){
+                    // Element is already in the correct state, skip modification
+                    // eslint-disable-next-line no-console
+                    console.debug(`Skipping ${element.tagName} for service ${service.name}, as it is already in the correct state...`)
+                    continue
+                }
+
                 if (consent){
                     for(const attr of attrs){
                         const attrValue = ds[attr]
@@ -348,7 +429,7 @@ export default class ConsentManager {
                     }
                     if (ds.title !== undefined)
                         element.title = ds.title
-                    if (ds['original-display'] !== undefined){
+                    if (ds['original-display'] !== undefined && ds['original-display'] !== ''){
                         element.style.display = ds['original-display']
                     } else {
                         element.style.removeProperty('display')
@@ -358,7 +439,7 @@ export default class ConsentManager {
                     if (ds.title !== undefined)
                         element.removeAttribute('title')
                     if (ds['original-display'] === undefined && element.style.display !== undefined)
-                        ds['original-display'] = element.style.display
+                        ds['original-display'] = element.style.display || ''
                     element.style.display = 'none'
                     for(const attr of attrs){
                         const attrValue = ds[attr]
