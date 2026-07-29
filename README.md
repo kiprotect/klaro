@@ -23,7 +23,7 @@ Current languages: Catalan, Croatian, Dutch, English, Finnish, French, Galician,
   everything that is required, including style sheets and translations.
 * **Intuitive and responsive**: Klaro is designed to blend in with
   your existing design and optimized for modern desktop and mobile browsers.
-* **Secure and reliable**: Klaro ensures that no third-party apps or
+* **Secure and reliable**: Klaro ensures https://github.com/kiprotect/klaro.gitthat no third-party apps or
   trackers are executed without the consent of the user, even when
   JavaScript is disabled or Klaro itself gets blocked.
 

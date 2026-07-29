@@ -224,11 +224,17 @@ export default class ConsentNotice extends React.Component {
                 />
             );
 
+        const hasNoticeTitle =
+            config.showNoticeTitle && t(['!', 'consentNotice', 'title']);
+        const noticeLabelProps = hasNoticeTitle
+            ? { 'aria-labelledby': 'id-cookie-title' }
+            : { 'aria-label': 'cookie notice' };
+
         const notice = (
             <div
                 role="dialog"
                 aria-describedby="id-cookie-notice"
-                aria-labelledby="id-cookie-title"
+                {...noticeLabelProps}
                 id="klaro-cookie-notice"
                 tabIndex="0"
                 autofocus={config.autoFocus}
@@ -242,7 +248,7 @@ export default class ConsentNotice extends React.Component {
                 }`}
             >
                 <div className="cn-body">
-                    {t(['!', 'consentNotice', 'title']) && config.showNoticeTitle && (
+                    {hasNoticeTitle && (
                         <h2 id="id-cookie-title">
                             {t(['consentNotice', 'title'])}
                         </h2>
